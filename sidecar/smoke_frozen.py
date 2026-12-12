@@ -123,6 +123,9 @@ def main() -> None:
             r = rpc.call("convert", pdf_path=str(pdfs["text"]), config=cfg, out_tmp_path=str(out), preview_n=3)["result"]
             check(r["record_count"] == 3 and [x["title"] for x in r["preview"]] == ["1. Overview", "2. Details", "3. Findings"],
                   "convert sections: 3 records, top-3 preview")
+            cfg_blocks = {**cfg, "extraction": {"type": "sections", "keep_blocks": True}}      # loads the lazily imported blocks module
+            r = rpc.call("convert", pdf_path=str(pdfs["text"]), config=cfg_blocks, out_tmp_path=str(work / "blocks.md"), preview_n=3)["result"]
+            check(r["record_count"] == 3, "convert sections with keep_blocks (blocks module is inside the frozen binary)")
             md = out.read_text(encoding="utf-8")
             check(md.startswith("Báo cáo tiếng Việt – đã kiểm tra") and "# 1. Overview" in md, "UTF-8 config and path survive the round trip")
 
