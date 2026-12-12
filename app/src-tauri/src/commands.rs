@@ -2,11 +2,14 @@
 use std::path::PathBuf;
 
 use serde_json::Value;
-use tauri::{AppHandle, Manager, State};
+use std::sync::Arc;
+
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::error::{AppError, AppResult};
 use crate::model::{OutputConfig, Workspace, WorkspaceFile};
 use crate::service::{AppCore, ConvertOutcome, SaveOutcome, CONVERT_TIMEOUT};
+use crate::sidecar::ProgressFn;
 use crate::workspace::AddReport;
 
 type Core<'a> = State<'a, AppCore>;
@@ -104,8 +107,17 @@ pub async fn validate_config(core: Core<'_>, config: Value) -> AppResult<Value> 
 }
 
 #[tauri::command]
-pub async fn convert(core: Core<'_>, file_id: String, config: Value) -> AppResult<ConvertOutcome> {
-    core.convert(&file_id, config, CONVERT_TIMEOUT).await
+pub async fn convert(app: AppHandle, core: Core<'_>, file_id: String, config: Value) -> AppResult<ConvertOutcome> {
+    let fid = file_id.clone();
+    let on_progress: ProgressFn = Arc::new(move |p: Value| {
+        let _ = app.emit("convert-progress", serde_json::json!({ "file_id": fid, "done": p["done"], "total": p["total"] }));
+    });
+    core.convert_progress(&file_id, config, CONVERT_TIMEOUT, Some(on_progress)).await
+}
+
+#[tauri::command]
+pub fn cancel_convert(core: Core) -> bool {
+    core.cancel_convert()
 }
 
 #[tauri::command]

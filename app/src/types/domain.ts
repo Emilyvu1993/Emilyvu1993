@@ -119,6 +119,9 @@ export interface OutlineResult {
   headings: OutlineHeading[];
   font_sizes: { size: number; chars: number; bold_chars: number }[];
   warning?: string | null;
+  /** the live preview scans only the first pages of a big file */
+  pages_scanned?: number;
+  page_count?: number;
 }
 
 export type Transform = "" | "trim" | "upper" | "lower" | "number" | "number:eu" | `date:${string}`;
@@ -176,6 +179,8 @@ export interface ConvertOutcome { job_id: string; config_hash: string; result: C
 export interface SaveOutcome { output_path: string; backup_path?: string | null; file: WorkspaceFile }
 
 export interface AddReport { added: string[]; skipped_duplicates: string[]; rejected: AppError[] }
+
+export interface ConvertProgress { file_id: string; done: number; total: number }
 
 export interface AppError { code: string; message: string; detail?: unknown }
 

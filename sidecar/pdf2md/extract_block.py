@@ -3,16 +3,18 @@ from __future__ import annotations
 
 from .config import compile_regex
 from .errors import NO_RECORDS_FOUND, ConvertError
-from .pdfio import apply_glyph_map, release
+from .pdfio import Progress, apply_glyph_map, release
 
 
-def page_texts(pdf, pages: list[int], glyph_map: dict | None = None) -> list[tuple[int, str]]:
+def page_texts(pdf, pages: list[int], glyph_map: dict | None = None, prog: Progress | None = None) -> list[tuple[int, str]]:
     out = []
     for pi in pages:
         page = pdf.pages[pi]
         apply_glyph_map(page, glyph_map)
         out.append((pi + 1, page.extract_text() or ""))
         release(page)
+        if prog:
+            prog.step()
     return out
 
 
@@ -31,14 +33,14 @@ def _pick(m) -> str | None:
     return v.strip() if v is not None else None
 
 
-def extract(pdf, pages: list[int], rule: dict) -> tuple[list[str], list[dict]]:
+def extract(pdf, pages: list[int], rule: dict, progress=None) -> tuple[list[str], list[dict]]:
     start = compile_regex(rule["start_pattern"], "extraction.start_pattern")
     end = compile_regex(rule["end_pattern"], "extraction.end_pattern") if rule.get("end_pattern") else None
     fps = {k: compile_regex(v, f"extraction.field_patterns.{k}") for k, v in (rule.get("field_patterns") or {}).items()}
 
     # Join pages so blocks may span page breaks; keep offsets -> page map.
     parts, offsets, pos = [], [], 0
-    for pno, txt in page_texts(pdf, pages, rule.get("glyph_map")):
+    for pno, txt in page_texts(pdf, pages, rule.get("glyph_map"), Progress(progress, len(pages))):
         offsets.append((pos, pno))
         parts.append(txt)
         pos += len(txt) + 1

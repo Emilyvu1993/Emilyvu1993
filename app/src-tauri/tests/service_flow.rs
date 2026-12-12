@@ -196,3 +196,119 @@ async fn text_document_sections_flow() {
     assert_eq!(e.detail.as_ref().unwrap()["body_font_size"], 10.0);
     assert_eq!(std::fs::read_to_string(&s.output_path).unwrap(), md);
 }
+
+fn make_many_pages_pdf(path: &Path, pages: usize) {
+    let py = SidecarSpec::dev().program;
+    let code = format!(
+        r#"
+from reportlab.pdfgen import canvas
+from reportlab.lib.pagesizes import A4
+c = canvas.Canvas(r"{p}", pagesize=A4)
+for i in range({n}):
+    c.setFont("Helvetica-Bold", 16); c.drawString(50, 600, f"Section {{i + 1}}")
+    c.setFont("Helvetica", 10); c.drawString(50, 570, "Body text of the section, long enough to be the most common size. " * 2)
+    c.showPage()
+c.save()
+"#,
+        p = path.display(),
+        n = pages
+    );
+    assert!(Command::new(py).arg("-c").arg(code).status().unwrap().success());
+}
+
+fn sections_cfg() -> Value {
+    json!({"name": "S", "extraction": {"type": "sections"}, "fields": [],
+           "template": {"record": "{{ markdown }}\n"}, "output": {"mode": "single_file"}})
+}
+
+#[tokio::test]
+async fn progress_events_arrive_in_order_and_end_at_the_page_count() {
+    let src = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let pdf = src.path().join("many.pdf");
+    make_many_pages_pdf(&pdf, 120);
+    let core = AppCore::new(Sidecar::new(SidecarSpec::dev()));
+    core.open_workspace(root.path()).unwrap();
+    let (rep, _) = core.add_files(&[pdf.to_string_lossy().into()]).unwrap();
+
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+    let s2 = seen.clone();
+    let cb: app_lib::sidecar::ProgressFn =
+        std::sync::Arc::new(move |p| s2.lock().unwrap().push((p["done"].as_u64().unwrap(), p["total"].as_u64().unwrap())));
+    let out = core.convert_progress(&rep.added[0], sections_cfg(), T, Some(cb)).await.unwrap();
+    assert_eq!(out.result["record_count"], 120);
+    let v = seen.lock().unwrap().clone();
+    assert!(v.len() >= 2, "expected several progress events, got {v:?}");
+    assert!(v.windows(2).all(|w| w[0].0 <= w[1].0), "progress went backwards: {v:?}");
+    assert_eq!(*v.last().unwrap(), (120, 120));
+}
+
+#[tokio::test]
+async fn cancel_stops_the_conversion_and_changes_nothing() {
+    let src = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let a = src.path().join("a.pdf");
+    std::fs::write(&a, b"%PDF-1.7 fake").unwrap();
+    // a sidecar that never answers keeps the conversion in flight until it is cancelled
+    let core = std::sync::Arc::new(AppCore::new(Sidecar::new(SidecarSpec {
+        program: "sleep".into(),
+        args: vec!["30".into()],
+        env: vec![],
+    })));
+    core.open_workspace(root.path()).unwrap();
+    let (rep, _) = core.add_files(&[a.to_string_lossy().into()]).unwrap();
+    let id = rep.added[0].clone();
+    assert!(!core.cancel_convert(), "nothing running yet");
+
+    let c2 = core.clone();
+    let id2 = id.clone();
+    let h = tokio::spawn(async move { c2.convert(&id2, sections_cfg(), T).await });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(core.cancel_convert());
+    assert_eq!(h.await.unwrap().unwrap_err().code, "CANCELLED");
+    assert!(!core.is_busy());
+    assert!(!core.cancel_convert());
+
+    let f = core.workspace().unwrap().files.into_iter().find(|f| f.id == id).unwrap();
+    assert_eq!(f.status, app_lib::model::FileStatus::New, "a cancel is not a failure");
+    assert!(f.last_error.is_none());
+    assert_eq!(f.draft_config.as_ref().unwrap()["name"], "S", "the user's config is kept");
+    assert_eq!(std::fs::read_dir(root.path().join(".tmp")).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(root.path().join("output")).unwrap().count(), 0);
+}
+
+/// End-to-end over a real big file: PDF2MD_BIG_PDF=/path/to/30mb.pdf cargo test -- --ignored --nocapture big_file
+#[tokio::test]
+#[ignore]
+async fn big_file_end_to_end() {
+    let Ok(path) = std::env::var("PDF2MD_BIG_PDF") else { return };
+    let root = tempfile::tempdir().unwrap();
+    let core = AppCore::new(Sidecar::new(SidecarSpec::dev()));
+    core.open_workspace(root.path()).unwrap();
+    let size_mb = std::fs::metadata(&path).unwrap().len() as f64 / 1_048_576.0;
+    let (rep, _) = core.add_files(&[path.clone()]).unwrap();
+    assert_eq!(rep.rejected.len(), 0, "a {size_mb:.1} MB file must be accepted: {:?}", rep.rejected);
+    let id = rep.added[0].clone();
+    let t = std::time::Instant::now();
+    let ins = core.inspect(&id).await.unwrap();
+    println!("inspect: {:.1}s, {} pages", t.elapsed().as_secs_f64(), ins["page_count"]);
+    let t = std::time::Instant::now();
+    let o = core.outline(&id, json!({"type": "sections", "heading_mode": "font"})).await.unwrap();
+    println!("outline: {:.1}s (scanned {} of {} pages)", t.elapsed().as_secs_f64(), o["pages_scanned"], o["page_count"]);
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c2 = count.clone();
+    let cb: app_lib::sidecar::ProgressFn = std::sync::Arc::new(move |_| { c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst); });
+    let t = std::time::Instant::now();
+    let cfg = json!({"name": "big", "extraction": {"type": "sections", "keep_blocks": true, "heading_exclude": "^(Is|Are) (it|he|she|they)\\b.*upside down\\?$"},
+                     "fields": [], "template": {"record": "{{ markdown }}\n"}, "output": {"mode": "single_file"}});
+    let out = core.convert_progress(&id, cfg, Duration::from_secs(1800), Some(cb)).await.unwrap();
+    println!("convert: {:.1}s, {} records, {} progress events", t.elapsed().as_secs_f64(), out.result["record_count"], count.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(count.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    let s = core.save_output(&out.job_id, &cfg_for_save()).unwrap();
+    println!("saved: {} ({:.1} MB)", s.output_path, std::fs::metadata(&s.output_path).unwrap().len() as f64 / 1_048_576.0);
+}
+
+fn cfg_for_save() -> Value {
+    json!({"name": "big", "extraction": {"type": "sections", "keep_blocks": true, "heading_exclude": "^(Is|Are) (it|he|she|they)\\b.*upside down\\?$"},
+           "fields": [], "template": {"record": "{{ markdown }}\n"}, "output": {"mode": "single_file"}})
+}

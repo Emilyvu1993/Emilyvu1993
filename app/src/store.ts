@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { api, pickPdfs, pickWorkspaceDir, toAppError } from "./lib/api";
+import { api, onConvertProgress as api_onProgress, pickPdfs, pickWorkspaceDir, toAppError } from "./lib/api";
 import { conversionKey } from "./lib/configUtils";
 import {
   DEFAULT_CONFIG, type AppError, type ConvertOutcome, type InspectResult, type OutputConfig,
@@ -17,6 +17,7 @@ interface State {
   previews: Record<string, Preview | undefined>;
   errors: Record<string, AppError | undefined>;
   busy: null | "convert" | "save" | "files";
+  progress: Record<string, { done: number; total: number; startedAt: number } | undefined>;
   notice: Notice | null;
 
   init(): Promise<void>;
@@ -31,12 +32,14 @@ interface State {
   deleteConfig(fileId: string, configId: string): Promise<void>;
   runInspect(fileId: string): Promise<void>;
   convert(fileId: string): Promise<void>;
+  cancelConvert(): Promise<void>;
   saveOutput(fileId: string): Promise<void>;
   discardPreview(fileId: string): Promise<void>;
   dismissError(fileId: string): void;
   setNotice(n: Notice | null): void;
 }
 
+let progressUnsub: (() => void) | null = null;
 const draftTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const clone = <T,>(v: T): T => structuredClone(v);
 
@@ -69,9 +72,15 @@ export const useStore = create<State>((set, get) => {
   };
 
   return {
-    workspace: null, configs: [], drafts: {}, inspect: {}, previews: {}, errors: {}, busy: null, notice: null,
+    workspace: null, configs: [], drafts: {}, inspect: {}, previews: {}, errors: {}, busy: null, progress: {}, notice: null,
 
     async init() {
+      if (!progressUnsub) {
+        progressUnsub = await api_onProgress((p) =>
+          set((s) => (s.busy === "convert"
+            ? { progress: { ...s.progress, [p.file_id]: { startedAt: s.progress[p.file_id]?.startedAt ?? Date.now(), done: p.done, total: p.total } } }
+            : s)));
+      }
       try {
         const last = await api.lastWorkspacePath();
         if (last) await get().openWorkspace(last);
@@ -169,18 +178,30 @@ export const useStore = create<State>((set, get) => {
     async convert(fileId) {
       const d = get().drafts[fileId];
       if (!d || get().busy) return;
-      set((s) => ({ busy: "convert", errors: { ...s.errors, [fileId]: undefined } }));
+      set((s) => ({
+        busy: "convert", errors: { ...s.errors, [fileId]: undefined },
+        progress: { ...s.progress, [fileId]: { done: 0, total: 0, startedAt: Date.now() } },
+      }));
       try {
         const outcome = await api.convert(fileId, d);
         set((s) => ({ previews: { ...s.previews, [fileId]: { outcome, key: conversionKey(d) } } }));
       } catch (e) {
-        // failure: keep draft untouched, drop any stale preview, show the error
-        set((s) => ({ previews: { ...s.previews, [fileId]: undefined } }));
-        fail(e, fileId);
+        if (toAppError(e).code === "CANCELLED") {
+          // the user stopped it: nothing failed and nothing changed (previous preview, output and config stay)
+          set({ notice: { kind: "info", text: "Conversion cancelled. Nothing was changed." } });
+        } else {
+          // failure: keep draft untouched, drop any stale preview, show the error
+          set((s) => ({ previews: { ...s.previews, [fileId]: undefined } }));
+          fail(e, fileId);
+        }
       } finally {
-        set({ busy: null });
+        set((s) => ({ busy: null, progress: { ...s.progress, [fileId]: undefined } }));
         try { hydrate(await api.getWorkspace()); } catch { /* ignore */ }
       }
+    },
+
+    async cancelConvert() {
+      try { await api.cancelConvert(); } catch (e) { fail(e); }
     },
 
     async saveOutput(fileId) {

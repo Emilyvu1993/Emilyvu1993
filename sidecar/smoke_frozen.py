@@ -70,6 +70,7 @@ class Rpc:
         self.watchdog.daemon = True                                                    # must not keep the interpreter alive
         self.watchdog.start()
         self.n = 0
+        self.progress: list[dict] = []                                                 # progress lines seen before final responses
         self.err: list[str] = []                                                       # sidecar stderr, shown when a check fails
         threading.Thread(target=lambda: [self.err.append(x.decode("utf-8", "replace")) for x in self.p.stderr], daemon=True).start()
 
@@ -77,13 +78,18 @@ class Rpc:
         self.n += 1
         self.p.stdin.write((json.dumps({"id": self.n, "method": method, "params": params}, ensure_ascii=False) + "\n").encode("utf-8"))
         self.p.stdin.flush()
-        line = self.p.stdout.readline()
-        if not line:
-            fail(f"sidecar exited during '{method}': {self.p.stderr.read().decode('utf-8', 'replace')[-1500:]}")
-        try:
-            r = json.loads(line.decode("utf-8"))
-        except ValueError:
-            fail(f"'{method}': sidecar wrote something that is not JSON: {line[:200]!r}")
+        while True:
+            line = self.p.stdout.readline()
+            if not line:
+                fail(f"sidecar exited during '{method}': {self.p.stderr.read().decode('utf-8', 'replace')[-1500:]}")
+            try:
+                r = json.loads(line.decode("utf-8"))
+            except ValueError:
+                fail(f"'{method}': sidecar wrote something that is not JSON: {line[:200]!r}")
+            if "progress" in r and "result" not in r and "error" not in r:        # streamed progress: keep waiting for the answer
+                self.progress.append(r["progress"])
+                continue
+            break
         check(r.get("id") == self.n, f"{method}: response id matches")
         if "error" in r and not expect_error:
             fail(f"'{method}' returned an error: {json.dumps(r['error'], ensure_ascii=True)}  (params: {json.dumps(params, ensure_ascii=True)[:300]})")
@@ -120,7 +126,10 @@ def main() -> None:
             out = work / "đầu ra.md"
             cfg = {"extraction": {"type": "sections"}, "fields": [], "output": {"mode": "single_file"},
                    "template": {"header": "Báo cáo tiếng Việt – đã kiểm tra\n\n", "record": "{{ markdown }}\n"}}
+            seen = len(rpc.progress)
             r = rpc.call("convert", pdf_path=str(pdfs["text"]), config=cfg, out_tmp_path=str(out), preview_n=3)["result"]
+            new = rpc.progress[seen:]
+            check(bool(new) and new[-1]["done"] == new[-1]["total"] == 2, "convert streams progress that ends at the page count")
             check(r["record_count"] == 3 and [x["title"] for x in r["preview"]] == ["1. Overview", "2. Details", "3. Findings"],
                   "convert sections: 3 records, top-3 preview")
             cfg_blocks = {**cfg, "extraction": {"type": "sections", "keep_blocks": True}}      # loads the lazily imported blocks module

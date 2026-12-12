@@ -53,6 +53,7 @@ pub mod codes {
     pub const JOB_NOT_FOUND: &str = "JOB_NOT_FOUND";
     pub const STALE_PREVIEW: &str = "STALE_PREVIEW";
     pub const TIMEOUT: &str = "TIMEOUT";
+    pub const CANCELLED: &str = "CANCELLED";
     pub const SIDECAR_CRASH: &str = "SIDECAR_CRASH";
     pub const SIDECAR_UNAVAILABLE: &str = "SIDECAR_UNAVAILABLE";
 }

@@ -1,7 +1,7 @@
 // In-memory stand-in for the Tauri backend so the UI can run in a plain browser
 // (design review, Playwright). Behaviour mirrors service.rs at a coarse level.
 import type {
-  AppError, ConvertOutcome, FieldMapping, InspectResult, OutlineResult, OutputConfig, OutputConfigDraft, Workspace, WorkspaceFile,
+  AppError, ConvertOutcome, ConvertProgress, FieldMapping, InspectResult, OutlineResult, OutputConfig, OutputConfigDraft, Workspace, WorkspaceFile,
 } from "../types/domain";
 import { conversionKey } from "./configUtils";
 
@@ -62,6 +62,23 @@ const state = {
   outputs: new Map<string, string>(),
   busy: false,
 };
+
+const listeners = new Set<(p: ConvertProgress) => void>();
+export function subscribeMockProgress(cb: (p: ConvertProgress) => void): () => void {
+  listeners.add(cb);
+  return () => { listeners.delete(cb); };
+}
+const cancelState = { requested: false };
+
+/** Simulates a long conversion: progress events, and Cancel is honoured between steps. */
+async function simulateWork(fileId: string): Promise<void> {
+  const total = 320;
+  for (let done = 0; done < total; done += 40) {
+    await delay(220);
+    if (cancelState.requested) throw err("CANCELLED", "Conversion cancelled");
+    listeners.forEach((l) => l({ file_id: fileId, done: done + 40, total }));
+  }
+}
 
 const err = (code: string, message: string, detail?: unknown): AppError => ({ code, message, detail });
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -190,8 +207,8 @@ const INSPECT: Record<string, InspectResult> = {
 };
 
 export async function mockInvoke<T>(cmd: string, a: Record<string, any> = {}): Promise<T> {
-  await delay(cmd === "convert" ? 700 : 60);
-  const r = ((): unknown => {
+  await delay(cmd === "convert" ? 50 : 60);
+  const r = await (async (): Promise<unknown> => {
     switch (cmd) {
       case "last_workspace_path": return null;
       case "open_workspace":
@@ -246,15 +263,24 @@ export async function mockInvoke<T>(cmd: string, a: Record<string, any> = {}): P
         return KIND[file(a.fileId).name] === "text" ? o : { ...o, total: 0, headings: [] };
       }
       case "validate_config": return { valid: true };
+      case "cancel_convert":
+        if (!state.busy) return false;
+        cancelState.requested = true;
+        return true;
       case "convert": {
         if (state.busy) throw err("BUSY", "A conversion is already running");
         file(a.fileId).draft_config = clone(a.config);
-        try { return convert(a.fileId, a.config); }
-        catch (e) {
+        state.busy = true;
+        cancelState.requested = false;
+        try {
+          await simulateWork(a.fileId);
+          return convert(a.fileId, a.config);
+        } catch (e) {
+          if ((e as AppError).code === "CANCELLED") throw e;          // a cancel is not a failure: status and config stay
           const f = file(a.fileId); const ae = e as AppError;
           f.status = "failed"; f.last_error = { code: ae.code, message: ae.message, at: new Date().toISOString() };
           throw e;
-        }
+        } finally { state.busy = false; }
       }
       case "save_output": {
         const j = state.jobs.get(a.jobId); state.jobs.delete(a.jobId);

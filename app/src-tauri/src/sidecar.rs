@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::error::{codes, AppError, AppResult};
 
@@ -55,14 +55,18 @@ struct Proc {
     stdout: BufReader<ChildStdout>,
 }
 
+/// Receives the `progress` object of intermediate `{"id", "progress"}` lines (e.g. `{"done": 3, "total": 320}`).
+pub type ProgressFn = std::sync::Arc<dyn Fn(Value) + Send + Sync>;
+
 pub struct Sidecar {
     spec: SidecarSpec,
     inner: Mutex<(Option<Proc>, u64)>,
+    cancel: Notify,
 }
 
 impl Sidecar {
     pub fn new(spec: SidecarSpec) -> Self {
-        Self { spec, inner: Mutex::new((None, 0)) }
+        Self { spec, inner: Mutex::new((None, 0)), cancel: Notify::new() }
     }
 
     fn spawn(&self) -> AppResult<Proc> {
@@ -86,8 +90,24 @@ impl Sidecar {
         Ok(Proc { child, stdin, stdout })
     }
 
+    /// Stop the call that is in flight (if any): its process tree is killed and it returns `CANCELLED`.
+    pub fn cancel(&self) {
+        self.cancel.notify_waiters();
+    }
+
     /// Returns the RPC `result`, or the sidecar's `error` mapped to AppError.
     pub async fn call(&self, method: &str, params: Value, timeout: Duration) -> AppResult<Value> {
+        self.call_with(method, params, timeout, None).await
+    }
+
+    /// Like `call`, forwarding `progress` lines to `on_progress` while waiting for the final response.
+    pub async fn call_with(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        on_progress: Option<ProgressFn>,
+    ) -> AppResult<Value> {
         let mut g = self.inner.lock().await;
         if g.0.is_none() {
             g.0 = Some(self.spawn()?);
@@ -105,26 +125,45 @@ impl Sidecar {
                 if proc.stdout.read_line(&mut buf).await? == 0 {
                     return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "sidecar exited"));
                 }
-                if let Ok(v) = serde_json::from_str::<Value>(&buf) {
-                    if v.get("id").and_then(Value::as_u64) == Some(id) {
-                        return Ok(v);
+                let Ok(v) = serde_json::from_str::<Value>(&buf) else { continue }; // stray line
+                if v.get("id").and_then(Value::as_u64) != Some(id) {
+                    continue; // stale line from an earlier call
+                }
+                if v.get("result").is_none() && v.get("error").is_none() {
+                    if let (Some(p), Some(cb)) = (v.get("progress"), on_progress.as_ref()) {
+                        cb(p.clone());
                     }
-                } // ignore stray / stale lines
+                    continue; // progress, not the answer
+                }
+                return Ok(v);
             }
         };
 
-        let resp = match tokio::time::timeout(timeout, io).await {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => {
+        enum Outcome {
+            Done(Result<std::io::Result<Value>, tokio::time::error::Elapsed>),
+            Cancelled,
+        }
+        let outcome = tokio::select! {
+            r = tokio::time::timeout(timeout, io) => Outcome::Done(r),
+            _ = self.cancel.notified() => Outcome::Cancelled,
+        };
+
+        let resp = match outcome {
+            Outcome::Done(Ok(Ok(v))) => v,
+            Outcome::Done(Ok(Err(e))) => {
                 kill(&mut g.0).await;
                 return Err(AppError::new(codes::SIDECAR_CRASH, format!("Converter crashed: {e}")));
             }
-            Err(_) => {
+            Outcome::Done(Err(_)) => {
                 kill(&mut g.0).await;
                 return Err(AppError::new(
                     codes::TIMEOUT,
                     format!("Conversion exceeded {}s and was cancelled", timeout.as_secs()),
                 ));
+            }
+            Outcome::Cancelled => {
+                kill(&mut g.0).await;
+                return Err(AppError::new(codes::CANCELLED, "Conversion cancelled"));
             }
         };
 
@@ -140,8 +179,20 @@ impl Sidecar {
     }
 }
 
+/// Kill the sidecar *and its children*. A PyInstaller one-file executable on Windows is a bootloader that
+/// runs the real Python program as a child; killing only the bootloader would leave that child working.
 async fn kill(p: &mut Option<Proc>) {
     if let Some(mut pr) = p.take() {
+        #[cfg(windows)]
+        if let Some(pid) = pr.child.id() {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .status()
+                .await;
+        }
         let _ = pr.child.kill().await;
     }
 }
@@ -174,6 +225,31 @@ mod tests {
         let sc = Sidecar::new(SidecarSpec { program: "true".into(), args: vec![], env: vec![] });
         let e = sc.call("ping", json!({}), Duration::from_secs(5)).await.unwrap_err();
         assert_eq!(e.code, codes::SIDECAR_CRASH);
+    }
+
+    #[tokio::test]
+    async fn progress_lines_reach_the_callback_and_the_answer_still_wins() {
+        let script = r#"read l; echo '{"id":1,"progress":{"done":1,"total":3}}'; echo 'noise'; echo '{"id":9,"progress":{"done":9,"total":9}}'; echo '{"id":1,"progress":{"done":3,"total":3}}'; echo '{"id":1,"result":{"ok":true}}'"#;
+        let sc = Sidecar::new(SidecarSpec { program: "sh".into(), args: vec!["-c".into(), script.into()], env: vec![] });
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let s2 = seen.clone();
+        let cb: ProgressFn = std::sync::Arc::new(move |p| s2.lock().unwrap().push(p));
+        let r = sc.call_with("x", json!({}), Duration::from_secs(10), Some(cb)).await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(*seen.lock().unwrap(), vec![json!({"done":1,"total":3}), json!({"done":3,"total":3})]); // id 9 and noise ignored
+    }
+
+    #[tokio::test]
+    async fn cancel_kills_the_call_and_the_next_call_respawns() {
+        let sc = std::sync::Arc::new(Sidecar::new(SidecarSpec { program: "sleep".into(), args: vec!["30".into()], env: vec![] }));
+        let s2 = sc.clone();
+        let h = tokio::spawn(async move { s2.call("x", json!({}), Duration::from_secs(30)).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        sc.cancel();
+        let e = h.await.unwrap().unwrap_err();
+        assert_eq!(e.code, codes::CANCELLED);
+        assert!(sc.inner.lock().await.0.is_none());
+        sc.cancel(); // nothing in flight: harmless
     }
 
     #[tokio::test]

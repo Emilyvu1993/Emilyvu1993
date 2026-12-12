@@ -8,23 +8,38 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import traceback
 
 from . import __version__, engine
 from .errors import INTERNAL, RPC_BAD_REQUEST, ConvertError
 
+PROGRESS_INTERVAL = 0.25   # seconds between progress lines (the last one, done == total, is always sent)
+
 METHODS = {
-    "ping": lambda p: {"pong": True, "version": __version__},
-    "inspect": lambda p: engine.inspect(
+    "ping": lambda p, prog=None: {"pong": True, "version": __version__},
+    "inspect": lambda p, prog=None: engine.inspect(
         p["pdf_path"], p.get("max_pages", 5), p.get("sample_rows", 3), p.get("table_strategy", "auto")),
-    "match_pattern": lambda p: engine.match_pattern(p["pdf_path"], p["pattern"], p.get("pages"), p.get("limit", 20)),
-    "outline": lambda p: engine.outline(p["pdf_path"], p["rule"], p.get("limit", 60)),
-    "validate_config": lambda p: engine.validate_config(p["config"]),
-    "convert": lambda p: engine.convert(p["pdf_path"], p["config"], p["out_tmp_path"], p.get("preview_n", 3)),
+    "match_pattern": lambda p, prog=None: engine.match_pattern(p["pdf_path"], p["pattern"], p.get("pages"), p.get("limit", 20)),
+    "outline": lambda p, prog=None: engine.outline(p["pdf_path"], p["rule"], p.get("limit", 60), p.get("max_pages", 30)),
+    "validate_config": lambda p, prog=None: engine.validate_config(p["config"]),
+    "convert": lambda p, prog=None: engine.convert(p["pdf_path"], p["config"], p["out_tmp_path"], p.get("preview_n", 3), prog),
 }
 
 
-def handle(line: str) -> dict:
+def _throttled(emit, rid):
+    last = [float("-inf")]
+
+    def cb(done: int, total: int) -> None:
+        now = time.monotonic()
+        if done >= total or now - last[0] >= PROGRESS_INTERVAL:
+            last[0] = now
+            emit({"id": rid, "progress": {"done": done, "total": total}})
+    return cb
+
+
+def handle(line: str, emit=None) -> dict:
+    """Handle one request line. `emit(obj)` (optional) receives intermediate {"id", "progress"} messages."""
     rid = None
     try:
         req = json.loads(line)
@@ -34,7 +49,7 @@ def handle(line: str) -> dict:
             raise ConvertError(RPC_BAD_REQUEST, f"Unknown method '{method}'")
         params = req.get("params") or {}
         try:
-            return {"id": rid, "result": METHODS[method](params)}
+            return {"id": rid, "result": METHODS[method](params, _throttled(emit, rid) if emit else None)}
         except KeyError as e:
             raise ConvertError(RPC_BAD_REQUEST, f"Missing param {e}") from e
     except ConvertError as e:
@@ -52,11 +67,14 @@ def main() -> None:
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    def emit(obj: dict) -> None:
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
     for line in sys.stdin:
         if not line.strip():
             continue
-        sys.stdout.write(json.dumps(handle(line), ensure_ascii=False) + "\n")
-        sys.stdout.flush()
+        emit(handle(line, emit))
 
 
 if __name__ == "__main__":

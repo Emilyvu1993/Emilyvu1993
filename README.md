@@ -23,7 +23,9 @@ a table is only a page layout (e.g. image + text columns): those stay plain text
 Text is never translated: original language and diacritics are kept (Unicode normalised to NFC, switchable).
 Limits: running headers/footers are recognised from repetition, so a **1-page** document cannot be cleaned;
 PDFs whose fonts lack a Unicode map (e.g. legacy Vietnamese fonts) are rejected with `TEXT_ENCODING_BROKEN` instead of producing garbage.
-Uploads: `.pdf` only, max 2 MB.
+Uploads: `.pdf` only, **max 30 MB**. Big files: the heading preview scans only the first 30 pages (instant), a conversion shows
+page progress and elapsed time and can be **cancelled** at any time without changing anything (measured: a 29.6 MB / 320-page file takes
+~55 s with tables/code detection, ~100-140 MB RAM). A scanned PDF (no text in the first 30 pages) is rejected in about a second.
 
 ### Tables
 - Strategies: `auto`, `lines` (ruled), `text` (borderless) and **`lines_text`** (ruled columns, rows taken from text; for tables with no horizontal rules; needs text reaching the last ruled column).

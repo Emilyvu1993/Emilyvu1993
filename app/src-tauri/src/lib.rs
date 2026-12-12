@@ -32,6 +32,7 @@ pub fn run() {
             commands::outline_file,
             commands::validate_config,
             commands::convert,
+            commands::cancel_convert,
             commands::save_output,
             commands::discard_preview,
         ])

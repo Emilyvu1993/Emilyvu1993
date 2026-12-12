@@ -79,9 +79,26 @@ def cid_ratio(page) -> float:
     return sum(1 for c in chars if c["text"].startswith("(cid:")) / len(chars)
 
 
+SCAN_PAGES = 30   # a document without any text in its first 30 selected pages is treated as scanned (fails fast)
+
+
+class Progress:
+    """Counts finished units of work (pages, over several phases) and reports (done, total) to an optional callback."""
+
+    def __init__(self, callback, total: int) -> None:
+        self.callback = callback
+        self.total = max(1, total)
+        self.done = 0
+
+    def step(self, n: int = 1) -> None:
+        self.done = min(self.total, self.done + n)
+        if self.callback:
+            self.callback(self.done, self.total)
+
+
 def ensure_text_layer(pdf: pdfplumber.PDF, pages: list[int]) -> None:
     sample = []
-    for i in pages:
+    for i in pages[:SCAN_PAGES]:
         if page_has_text(pdf.pages[i]):
             sample.append(i)
             if len(sample) == 3:
@@ -90,7 +107,7 @@ def ensure_text_layer(pdf: pdfplumber.PDF, pages: list[int]) -> None:
         raise ConvertError(
             NO_TEXT_LAYER,
             "No selectable text found (scanned/image PDF is not supported)",
-            {"pages_checked": [p + 1 for p in pages]},
+            {"pages_checked": [p + 1 for p in pages[:SCAN_PAGES]]},
         )
     for i in sample:
         r = cid_ratio(pdf.pages[i])

@@ -292,6 +292,9 @@ function OutlinePanel({ fileId, rule }: { fileId: string; rule: SectionsRule }) 
       )}
       {res && res.total > 0 && (
         <>
+          {res.page_count != null && res.pages_scanned != null && res.pages_scanned < res.page_count && (
+            <div className="small muted">Preview of the first {res.pages_scanned} of {res.page_count} pages. Convert processes every page.</div>
+          )}
           <div className="small muted">{res.total} heading{res.total === 1 ? "" : "s"} → {res.total} record{res.total === 1 ? "" : "s"} · body text {res.body_size}pt</div>
           <ol className="outline">
             {res.headings.map((h, i) => (

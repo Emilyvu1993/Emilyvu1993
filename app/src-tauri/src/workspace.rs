@@ -9,8 +9,8 @@ use crate::error::{codes, AppError, AppResult};
 use crate::fs_atomic::write_atomic;
 use crate::model::*;
 
-/// Hard upload limit (2 MiB). Checked via metadata BEFORE reading the file.
-pub const MAX_PDF_BYTES: u64 = 2 * 1024 * 1024;
+/// Hard upload limit (30 MiB, shown as "30 MB" by Windows). Checked via metadata BEFORE reading the file.
+pub const MAX_PDF_BYTES: u64 = 30 * 1024 * 1024;
 
 pub struct WorkspaceStore {
     pub root: PathBuf,
@@ -96,7 +96,7 @@ impl WorkspaceStore {
         if meta.len() > MAX_PDF_BYTES {
             return Err(AppError::new(
                 codes::FILE_TOO_LARGE,
-                format!("{shown}: {:.2} MB exceeds the 2 MB limit", meta.len() as f64 / 1_048_576.0),
+                format!("{shown}: {:.2} MB exceeds the {} MB limit", meta.len() as f64 / 1_048_576.0, MAX_PDF_BYTES / 1_048_576),
             )
             .with_detail(serde_json::json!({ "size_bytes": meta.len(), "max_bytes": MAX_PDF_BYTES })));
         }
@@ -234,7 +234,7 @@ mod tests {
         assert_eq!(r.added.len(), 2, "valid files in the same batch still added");
         let codes_: Vec<_> = r.rejected.iter().map(|e| e.code.as_str()).collect();
         assert_eq!(codes_, vec![codes::FILE_TOO_LARGE, codes::NOT_A_PDF, codes::NOT_A_PDF, codes::NOT_A_PDF]);
-        assert!(r.rejected[0].message.contains("exceeds the 2 MB limit"));
+        assert!(r.rejected[0].message.contains("exceeds the 30 MB limit"));
         // rejected files leave nothing behind
         assert_eq!(fs::read_dir(root.path().join("pdfs")).unwrap().count(), 2);
         assert_eq!(st.ws.files.len(), 2);

@@ -20,10 +20,11 @@ use crate::config_store::ConfigStore;
 use crate::error::{codes, AppError, AppResult};
 use crate::fs_atomic;
 use crate::model::*;
-use crate::sidecar::Sidecar;
+use crate::sidecar::{ProgressFn, Sidecar};
 use crate::workspace::{AddReport, WorkspaceStore};
 
-pub const CONVERT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Only guards against a hang: the user stops a long conversion with Cancel.
+pub const CONVERT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct Job {
@@ -176,6 +177,25 @@ impl AppCore {
     }
 
     pub async fn convert(&self, file_id: &str, config: Value, timeout: Duration) -> AppResult<ConvertOutcome> {
+        self.convert_progress(file_id, config, timeout, None).await
+    }
+
+    /// Stop the running conversion. Returns false when nothing is running.
+    pub fn cancel_convert(&self) -> bool {
+        if !self.is_busy() {
+            return false;
+        }
+        self.sidecar.cancel();
+        true
+    }
+
+    pub async fn convert_progress(
+        &self,
+        file_id: &str,
+        config: Value,
+        timeout: Duration,
+        on_progress: Option<ProgressFn>,
+    ) -> AppResult<ConvertOutcome> {
         if self.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return Err(AppError::new(codes::BUSY, "A conversion is already running"));
         }
@@ -192,10 +212,11 @@ impl AppCore {
 
         let res = self
             .sidecar
-            .call(
+            .call_with(
                 "convert",
                 json!({ "pdf_path": pdf, "config": config, "out_tmp_path": staging.to_string_lossy(), "preview_n": 3 }),
                 timeout,
+                on_progress,
             )
             .await;
 
@@ -208,6 +229,11 @@ impl AppCore {
                     Job { file_id: file_id.into(), config_hash: config_hash.clone(), staging, per_record },
                 );
                 Ok(ConvertOutcome { job_id, config_hash, result })
+            }
+            Err(e) if e.code == codes::CANCELLED => {
+                // the user stopped it: nothing failed, nothing changed (output/, config and file status stay as they were)
+                let _ = fs_atomic::remove_any(&staging);
+                Err(e)
             }
             Err(e) => {
                 let _ = fs_atomic::remove_any(&staging);

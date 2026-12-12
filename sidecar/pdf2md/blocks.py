@@ -18,7 +18,7 @@ import statistics
 from dataclasses import dataclass, field
 
 from .extract_sections import MONO_RE, Line, _styled_runs
-from .pdfio import apply_glyph_map, release
+from .pdfio import Progress, apply_glyph_map, release
 
 CARD_MIN_WIDTH = 0.85       # of the page width
 CARD_MIN_HEIGHT = 30.0      # smaller = a clipped fragment, ignored
@@ -301,7 +301,7 @@ def _mono_runs_as_blocks(lines: list[Line]) -> list[Line]:
     return out
 
 
-def apply(pdf, pages: list[int], lines: list[Line], rule: dict) -> list[Line]:
+def apply(pdf, pages: list[int], lines: list[Line], rule: dict, prog: Progress | None = None) -> list[Line]:
     """Replace the lines of tables / code blocks with one Markdown block line each, in reading order."""
     gm = rule.get("glyph_map")
     per_page: dict[int, list[Block]] = {}
@@ -310,6 +310,8 @@ def apply(pdf, pages: list[int], lines: list[Line], rule: dict) -> list[Line]:
         apply_glyph_map(page, gm)
         per_page[pi + 1] = page_blocks(page, pi + 1)
         release(page)
+        if prog:
+            prog.step()
     blocks = merge_across_pages(per_page)
 
     kept = [l for l in lines if not any(b.page == l.page and _inside(l, b) for b in blocks)]

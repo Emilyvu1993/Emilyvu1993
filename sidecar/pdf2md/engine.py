@@ -119,14 +119,16 @@ def match_pattern(pdf_path: str, pattern: str, pages: str | None = None, limit: 
         return {"total": total, "hits": hits}
 
 
-def outline(pdf_path: str, rule: dict, limit: int = 60) -> dict:
+def outline(pdf_path: str, rule: dict, limit: int = 60, max_pages: int = 30) -> dict:
     """Detected headings for a `sections` rule (no template/fields needed)."""
     rule = {**rule, "type": "sections"}
     validate_extraction(rule)
     with open_pdf(pdf_path) as pdf:
         pages = parse_pages(rule.get("pages"), len(pdf.pages))
         ensure_text_layer(pdf, pages)
-        return extract_sections.outline(pdf, pages, rule, limit)
+        scan = pages[:max_pages]                    # a live preview must stay fast on a 30 MB file
+        res = extract_sections.outline(pdf, scan, rule, limit)
+        return {**res, "pages_scanned": len(scan), "page_count": len(pages)}
 
 
 def validate_config(config: dict) -> dict:
@@ -160,7 +162,7 @@ def _silent_rm(p: str) -> None:
         pass
 
 
-def convert(pdf_path: str, config: dict, out_tmp_path: str, preview_n: int = 3) -> dict:
+def convert(pdf_path: str, config: dict, out_tmp_path: str, preview_n: int = 3, progress=None) -> dict:
     """Extract -> map -> render. Writes ONLY to out_tmp_path (staging). Never touches final output."""
     validate(config)
     compiled = compile_templates(config["template"])  # fail fast before parsing the PDF
@@ -172,7 +174,7 @@ def convert(pdf_path: str, config: dict, out_tmp_path: str, preview_n: int = 3) 
         pages = parse_pages(rule.get("pages"), len(pdf.pages))
         ensure_text_layer(pdf, pages)
         mod = {"table": extract_table, "block": extract_block, "sections": extract_sections}[rule["type"]]
-        columns, raw = mod.extract(pdf, pages, rule)
+        columns, raw = mod.extract(pdf, pages, rule, progress)
 
     records = map_records(columns, raw, config.get("fields") or [])
     if rule["type"] == "table" and rule.get("record_mode", "row") == "table":

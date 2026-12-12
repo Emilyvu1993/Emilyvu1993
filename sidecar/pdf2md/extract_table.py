@@ -5,7 +5,7 @@ import re
 
 from .angles import convert_row, page_uses_font, skip_set
 from .errors import NO_RECORDS_FOUND, TABLE_NOT_FOUND, ConvertError
-from .pdfio import apply_glyph_map, release
+from .pdfio import Progress, apply_glyph_map, release
 
 TEXT_SETTINGS = {"vertical_strategy": "text", "horizontal_strategy": "text"}
 # columns from ruled vertical lines, rows from text baselines: for tables with no horizontal rules
@@ -78,9 +78,10 @@ def title_above(page, bbox, glyph_map: dict | None = None) -> str:
     return re.sub(r"\s+", " ", lines[-1]) if lines else ""
 
 
-def extract(pdf, pages: list[int], rule: dict) -> tuple[list[str], list[dict]]:
+def extract(pdf, pages: list[int], rule: dict, progress=None) -> tuple[list[str], list[dict]]:
+    prog = Progress(progress, len(pages))
     if rule.get("record_mode", "row") == "table":
-        return extract_per_table(pdf, pages, rule)
+        return extract_per_table(pdf, pages, rule, prog)
 
     header_row = rule.get("header_row", 0)
     table_index = rule.get("table_index")
@@ -100,6 +101,7 @@ def extract(pdf, pages: list[int], rule: dict) -> tuple[list[str], list[dict]]:
         tables = find_tables(page, strategy, gm, rule.get("text_x_tolerance"))
         use_angle = bool(angle) and page_uses_font(page, angle["font"])  # before release: needs the page's chars
         release(page)
+        prog.step()
         chosen = tables if table_index is None else (
             [tables[table_index]] if table_index < len(tables) else []
         )
@@ -142,7 +144,7 @@ def extract(pdf, pages: list[int], rule: dict) -> tuple[list[str], list[dict]]:
     return header, records
 
 
-def extract_per_table(pdf, pages: list[int], rule: dict) -> tuple[list[str], list[dict]]:
+def extract_per_table(pdf, pages: list[int], rule: dict, prog: Progress | None = None) -> tuple[list[str], list[dict]]:
     """Each detected table keeps its own header and becomes ONE record group (e.g. one per month).
     Rows carry _table / _title so the engine can group them."""
     header_row = rule.get("header_row", 0)
@@ -180,6 +182,8 @@ def extract_per_table(pdf, pages: list[int], rule: dict) -> tuple[list[str], lis
                 rows_out.append(dict(zip(header, r)) | {"_page": pi + 1, "_table": n_tables, "_title": title})
             n_tables += 1
         release(page)
+        if prog:
+            prog.step()
 
     if n_tables == 0:
         raise ConvertError(

@@ -1,8 +1,15 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { conversionKey } from "../../lib/configUtils";
 import { useStore } from "../../store";
+
+function Elapsed({ since }: { since: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => { const h = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(h); }, []);
+  const sec = Math.max(0, Math.round((now - since) / 1000));
+  return <>{String(Math.floor(sec / 60)).padStart(2, "0")}:{String(sec % 60).padStart(2, "0")}</>;
+}
 
 function cell(v: unknown): { text: string; full?: string } {
   if (Array.isArray(v)) return { text: `[${v.length} items]`, full: JSON.stringify(v).slice(0, 2000) };
@@ -14,12 +21,28 @@ export function PreviewPane({ fileId }: { fileId: string }) {
   const preview = useStore((s) => s.previews[fileId]);
   const draft = useStore((s) => s.drafts[fileId]);
   const busy = useStore((s) => s.busy);
+  const prog = useStore((s) => s.progress[fileId]);
   const file = useStore((s) => s.workspace?.files.find((f) => f.id === fileId));
   const [tab, setTab] = useState<"rendered" | "markdown" | "data">("rendered");
   const { saveOutput, discardPreview } = useStore.getState();
 
   if (busy === "convert") {
-    return <section className="preview"><div className="empty"><div className="spinner" aria-hidden />Converting…</div></section>;
+    const pct = prog && prog.total > 0 ? Math.min(100, Math.round((prog.done / prog.total) * 100)) : 0;
+    return (
+      <section className="preview" aria-label="Converting">
+        <div className="empty">
+          <div className="spinner" aria-hidden />
+          <div>Converting…</div>
+          <div className="bar" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}><div style={{ width: `${pct}%` }} /></div>
+          <div className="small muted">
+            {prog && prog.total > 0 ? <>page {prog.done} / {prog.total} · {pct}%</> : <>starting…</>}
+            {prog && <> · <Elapsed since={prog.startedAt} /></>}
+          </div>
+          <button className="btn" onClick={() => useStore.getState().cancelConvert()}>Cancel</button>
+          <p className="muted small">Large files can take a few minutes. Cancel stops it without changing anything.</p>
+        </div>
+      </section>
+    );
   }
   if (!preview) {
     return (

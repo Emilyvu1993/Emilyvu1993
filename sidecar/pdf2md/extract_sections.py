@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 
 from .config import compile_regex
 from .errors import NO_RECORDS_FOUND, ConvertError
-from .pdfio import apply_glyph_map, release
+from .pdfio import Progress, apply_glyph_map, release
 
 COLUMNS = ["title", "level", "parent", "heading", "body", "markdown", "page", "page_end", "word_count"]
 MAX_LEVEL = 6
@@ -116,7 +116,8 @@ def _styled_runs(chars: list[dict], text: str, normalize: bool) -> list[tuple[st
     return [r for r in out if r[0]]
 
 
-def load_lines(pdf, pages: list[int], normalize: bool = True, glyph_map: dict | None = None) -> list[Line]:
+def load_lines(pdf, pages: list[int], normalize: bool = True, glyph_map: dict | None = None,
+               prog: Progress | None = None) -> list[Line]:
     out: list[Line] = []
     for pi in pages:
         page = pdf.pages[pi]
@@ -135,6 +136,8 @@ def load_lines(pdf, pages: list[int], normalize: bool = True, glyph_map: dict | 
             out.append(Line(text, pi + 1, ln["top"], ln["bottom"], size, bold, float(page.height), runs=runs,
                             x0=ln["x0"], x1=ln["x1"], mono_frac=mono_frac))
         release(page)
+        if prog:
+            prog.step()
     return out
 
 
@@ -358,11 +361,13 @@ def build_sections(lines: list[Line], rule: dict) -> list[dict]:
 REF_PAGES = 6  # pages sampled to recognise running headers/footers, whatever subset the user selected
 
 
-def analyze(pdf, pages: list[int], rule: dict):
+def analyze(pdf, pages: list[int], rule: dict, progress=None):
     norm = rule.get("normalize_unicode", True)
     ref = list(range(min(len(pdf.pages), REF_PAGES)))
     wanted = set(pages)
-    lines = load_lines(pdf, sorted(wanted | set(ref)) if rule.get("skip_header_footer", True) else pages, norm, rule.get("glyph_map"))
+    to_load = sorted(wanted | set(ref)) if rule.get("skip_header_footer", True) else pages
+    prog = Progress(progress, len(to_load) + (len(pages) if rule.get("keep_blocks") else 0))
+    lines = load_lines(pdf, to_load, norm, rule.get("glyph_map"), prog)
     if rule.get("skip_header_footer", True):
         repeated = running_keys([l for l in lines if l.page - 1 in ref], len(ref))
         lines = drop_running_lines([l for l in lines if l.page - 1 in wanted], repeated)
@@ -370,7 +375,7 @@ def analyze(pdf, pages: list[int], rule: dict):
         raise ConvertError(NO_RECORDS_FOUND, "No text lines found on the selected pages")
     if rule.get("keep_blocks"):
         from . import blocks  # lazy: blocks imports this module
-        lines = blocks.apply(pdf, pages, lines, rule)
+        lines = blocks.apply(pdf, pages, lines, rule, prog)
     body_size, body_bold = body_style(lines)
     detect_headings(lines, rule, body_size, body_bold)
     return lines, body_size
@@ -386,8 +391,8 @@ def size_histogram(lines: list[Line], top: int = 8) -> list[dict]:
     return [{"size": s, "chars": n, "bold_chars": b[s]} for s, n in sorted(c.items(), key=lambda x: -x[1])[:top]]
 
 
-def extract(pdf, pages: list[int], rule: dict) -> tuple[list[str], list[dict]]:
-    lines, body_size = analyze(pdf, pages, rule)
+def extract(pdf, pages: list[int], rule: dict, progress=None) -> tuple[list[str], list[dict]]:
+    lines, body_size = analyze(pdf, pages, rule, progress)
     if not any(l.kind for l in lines):
         raise ConvertError(
             NO_RECORDS_FOUND,

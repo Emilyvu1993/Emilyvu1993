@@ -150,5 +150,18 @@ assert.match(await page.locator(".md-src").innerText(), /^## OCTOBER 2026 00:00 
 await shot("7-record-per-table");
 step("table: one record per table (month) + glyph map preset");
 
+// long conversion: progress is shown, Cancel stops it and changes nothing
+await page.getByRole("button", { name: "Convert & preview" }).click();
+await page.getByText(/page \d+ \/ 320/).waitFor();
+await page.getByRole("progressbar").waitFor();
+await page.getByRole("button", { name: "Cancel" }).click();
+await page.getByText(/Conversion cancelled\. Nothing was changed\./).waitFor();
+await page.getByText(/Preview · top 2 of 2 records/).waitFor();                       // the previous preview is untouched
+assert.equal(await page.getByRole("alert").count(), 0);                                 // a cancel is not an error
+assert.equal(await page.locator(".file-item.active .badge.failed").count(), 0);          // ...and does not mark the file as failed
+await page.getByRole("button", { name: "Convert & preview" }).click();                  // the app is usable again after a cancel
+await page.getByText(/Preview · top 2 of 2 records/).waitFor();
+step("long conversion: progress, Cancel changes nothing, can convert again");
+
 await browser.close();
 console.log(process.exitCode ? "FAILED" : "ALL UI FLOWS PASSED");

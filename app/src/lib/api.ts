@@ -1,6 +1,6 @@
 // Typed IPC wrappers. Outside Tauri (browser dev / UI tests) a mock backend is used.
 import type {
-  AddReport, AppError, ConvertOutcome, InspectResult, MatchResult, OutlineResult, OutputConfig,
+  AddReport, AppError, ConvertOutcome, ConvertProgress, InspectResult, MatchResult, OutlineResult, OutputConfig,
   ExtractionRule, OutputConfigDraft, SaveOutcome, Workspace, WorkspaceFile,
 } from "../types/domain";
 
@@ -49,6 +49,7 @@ export const api = {
   outline: (fileId: string, rule: ExtractionRule) => invoke<OutlineResult>("outline_file", { fileId, rule }),
   validateConfig: (config: OutputConfigDraft) => invoke<{ valid: true }>("validate_config", { config }),
   convert: (fileId: string, config: OutputConfigDraft) => invoke<ConvertOutcome>("convert", { fileId, config }),
+  cancelConvert: () => invoke<boolean>("cancel_convert"),
   saveOutput: (jobId: string, config: OutputConfigDraft) => invoke<SaveOutcome>("save_output", { jobId, config }),
   discardPreview: (jobId: string) => invoke<void>("discard_preview", { jobId }),
 };
@@ -66,4 +67,14 @@ export async function pickPdfs(): Promise<string[]> {
   const { open } = await import("@tauri-apps/plugin-dialog");
   const r = await open({ multiple: true, title: "Add PDF files", filters: [{ name: "PDF", extensions: ["pdf"] }] });
   return Array.isArray(r) ? r : r ? [r] : [];
+}
+
+/** Progress of a running conversion: the Tauri event in the app, a simulator in the browser mock. Returns an unsubscribe function. */
+export async function onConvertProgress(cb: (p: ConvertProgress) => void): Promise<() => void> {
+  if (inTauri) {
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen<ConvertProgress>("convert-progress", (e) => cb(e.payload));
+  }
+  const { subscribeMockProgress } = await import("./mockBackend");
+  return subscribeMockProgress(cb);
 }
